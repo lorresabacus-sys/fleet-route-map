@@ -1,678 +1,643 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Fleet Route Tracker</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<style>
-html,body,#map{height:100%;width:100%;margin:0;font-family:Arial,sans-serif}
-#panel{position:absolute;top:12px;left:12px;z-index:1000;background:#fff;padding:14px;border-radius:9px;width:270px;max-width:calc(100vw - 52px);box-shadow:0 2px 10px #0003;box-sizing:border-box}
-#panel b{font-size:17px}
-#status,#gpsStatus,#sheetStatus{margin-top:8px;font-size:13px;line-height:1.4;overflow-wrap:anywhere}
-#gpsStatus{font-size:12px;color:#1a73e8}
-#sheetStatus{font-size:11px;color:#555}
-.btn-row{display:flex;gap:8px;margin-top:10px}
-button{padding:8px 12px;border:0;border-radius:5px;background:#1976d2;color:#fff;cursor:pointer;font-size:12px}
-#resetBtn{background:#666}
-#tripLog{display:none;margin-top:10px;padding:10px;border-radius:6px;background:#f1f8f4;border:1px solid #188038;font-size:12px;line-height:1.5}
-#tripLog h4{margin:0 0 6px;font-size:14px;color:#188038}
-#tripLog table{width:100%;border-collapse:collapse}
-#tripLog td{padding:2px 0}
-#tripLog td:last-child{text-align:right;font-weight:bold}
-.legend{font-size:11px;color:#555;margin-top:8px}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 4px 0 8px}
-@media(max-width:600px){#panel{top:8px;left:8px;padding:10px;width:235px}}
-</style>
-</head>
-<body>
+const SHEET_CONFIG = {
+  TRIPS: 'Trips',
+  LOADING_POINTS: 'Loading Points',
+  DELIVERY_POINTS: 'Delivery Points',
+  TRACKER_BASE_URL: 'https://lorresabacus-sys.github.io/Index.html/Index.html',
 
-<div id="panel">
-  <b>Fleet Route Tracker</b>
-  <div id="status">Loading route...</div>
-  <div id="gpsStatus">Waiting for Traccar GPS...</div>
-  <div id="sheetStatus">Sheet sync: waiting</div>
-
-  <div class="legend">
-    <span class="dot" style="background:#1976d2"></span>Road route
-    <span class="dot" style="background:#16a34a"></span>Actual GPS path
-  </div>
-
-  <div id="tripLog">
-    <h4>Trip Log</h4>
-    <table>
-      <tr><td>Start</td><td id="logStart">-</td></tr>
-      <tr><td>Arrival</td><td id="logEnd">-</td></tr>
-      <tr><td>Duration</td><td id="logDuration">-</td></tr>
-      <tr><td>Distance travelled</td><td id="logTraveled">-</td></tr>
-      <tr><td>Planned route</td><td id="logPlanned">-</td></tr>
-    </table>
-  </div>
-
-  <div class="btn-row">
-    <button onclick="manualSaveDistance()">Save KM</button>
-    <button onclick="resetRoute()" id="resetBtn">Reset</button>
-  </div>
-</div>
-
-<div id="map"></div>
-
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-
-<script>
-// ================= CONFIGURATION =================
-
-// YOUR NEW TRACCAR GPS APPS SCRIPT URL
-const GPS_API_URL =
-"https://script.google.com/macros/s/AKfycbyL8xjlHQm-Jx_d9FY9SMA9A0Vf4EE5zIw1ZuH6Gl_Ye9GjL-v7u0JrUdNRKkU8nF7GWw/exec";
-
-// EXISTING GOOGLE SHEETS WEB APP URL
-const GOOGLE_SHEET_WEBAPP_URL =
-"https://script.google.com/macros/s/AKfycbzi8HebLj59GpkORG4jvFlMGC91RWJ5c5NluDamK7CMgZ5tmGrONC5y2Ngbz3K5df0UNA/exec";
-
-const GPS_POLL_MS = 10000;
-const ARRIVAL_RADIUS_METERS = 50;
-const MIN_STEP_METERS = 5;
-const MAX_STEP_METERS = 2000;
-
-
-// ================= URL PARAMETERS =================
-
-const params = new URLSearchParams(window.location.search);
-
-const tripId = params.get("tripId") || "";
-const deviceId = params.get("deviceId") || "";
-
-function getCoordinate(value){
-  if(!value) return null;
-
-  const parts = value.split(",").map(v => Number(v.trim()));
-
-  if(
-    parts.length !== 2 ||
-    !parts.every(Number.isFinite) ||
-    Math.abs(parts[0]) > 90 ||
-    Math.abs(parts[1]) > 180
-  ) return null;
-
-  return [parts[0],parts[1]];
-}
-
-const origin = getCoordinate(params.get("o"));
-const destination = getCoordinate(params.get("d"));
-const vehicleStart = getCoordinate(params.get("v"));
-
-
-// ================= MAP =================
-
-const map = L.map("map").setView([10.3157,123.8854],12);
-
-L.tileLayer(
-  "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-  {
-    maxZoom:19,
-    attribution:"&copy; OpenStreetMap contributors"
+  HEADERS: {
+    TRIP_ID: 'Trip ID',
+    LOADING_NAME: 'Loading Point',
+    DELIVERY_NAME: 'Delivery Point',
+    LOADING_COORD: 'Loading Coordinates',
+    DELIVERY_COORD: 'Delivery Coordinates',
+    ROUTE_LINK: 'Route Link',
+    ROUTE_IMG: 'Route Map Image',
+    TOTAL_DISTANCE: 'Total Distance Travelled (KM)',
+    DRIVER_ID: 'Driver Identifier Number'
   }
-).addTo(map);
-
-const $ = id => document.getElementById(id);
-
-function status(t){
-  $("status").textContent = t;
-}
-
-function gpsStatus(t,color){
-  $("gpsStatus").textContent = t;
-  $("gpsStatus").style.color = color || "#1a73e8";
-}
-
-function sheetStatus(t,color){
-  $("sheetStatus").textContent = t;
-  $("sheetStatus").style.color = color || "#555";
-}
-
-function distanceBetween(a,b){
-  return map.distance(
-    L.latLng(a[0],a[1]),
-    L.latLng(b[0],b[1])
-  );
-}
-
-function formatTime(ts){
-  return new Date(ts).toLocaleString("en-PH",{
-    month:"short",
-    day:"numeric",
-    hour:"2-digit",
-    minute:"2-digit"
-  });
-}
-
-function formatDuration(ms){
-  const m = Math.max(0,Math.round(ms/60000));
-  const h = Math.floor(m/60);
-  return h ? h+" h "+(m%60)+" min" : m+" min";
-}
-
-
-// ================= TRIP STATE =================
-
-let routeCoordinates = [];
-let plannedDistanceM = 0;
-
-let roadRouteLine = null;
-let actualPathLine = null;
-
-let truckMarker = null;
-let loadingMarker = null;
-let deliveryMarker = null;
-
-let actualPath = [];
-let lastAcceptedFix = null;
-
-let traveledM = 0;
-let startedAt = Date.now();
-let arrivedAt = null;
-let arrived = false;
-let saving = false;
-
-let pollTimer = null;
-let rerouting = false;
-let lastRerouteAt = 0;
-let lastReroutePoint = null;
-let gpsRequestPending = false;
-
-
-// ================= ROAD ROUTING =================
-
-async function getRoadRoute(start,end){
-
-  const url =
-    "https://router.project-osrm.org/route/v1/driving/" +
-    start[1]+","+start[0]+";"+
-    end[1]+","+end[0]+
-    "?overview=full&geometries=geojson";
-
-  const response = await fetch(url);
-
-  if(!response.ok){
-    throw new Error("Routing service HTTP "+response.status);
-  }
-
-  const data = await response.json();
-
-  if(data.code !== "Ok" || !data.routes || !data.routes.length){
-    throw new Error(data.message || "Road route unavailable");
-  }
-
-  return {
-    points:data.routes[0].geometry.coordinates.map(
-      p => [p[1],p[0]]
-    ),
-    distance:data.routes[0].distance
-  };
-}
-
-
-// ================= LOAD ROUTE =================
-
-async function loadRoute(){
-
-  if(!origin || !destination){
-    status("Missing coordinates. URL needs o=loadingLat,loadingLng and d=deliveryLat,deliveryLng.");
-    return;
-  }
-
-  try{
-
-    status("Calculating loading-to-delivery road route...");
-
-    const route = await getRoadRoute(origin,destination);
-
-    routeCoordinates = route.points;
-    plannedDistanceM = route.distance;
-
-    roadRouteLine = L.polyline(
-      routeCoordinates,
-      {
-        color:"#1976d2",
-        weight:6,
-        opacity:.9
-      }
-    ).addTo(map);
-
-    actualPathLine = L.polyline(
-      [],
-      {
-        color:"#16a34a",
-        weight:5,
-        opacity:.95
-      }
-    ).addTo(map);
-
-    loadingMarker = L.marker(origin)
-      .addTo(map)
-      .bindPopup("Loading Point");
-
-    deliveryMarker = L.marker(destination)
-      .addTo(map)
-      .bindPopup("Delivery Point");
-
-    const start = vehicleStart || origin;
-
-    truckMarker = L.marker(start)
-      .addTo(map)
-      .bindPopup("Traccar Driver Location");
-
-    map.fitBounds(
-      L.latLngBounds([origin,destination]),
-      {padding:[40,40]}
-    );
-
-    status(
-      "Planned road distance: "+
-      (plannedDistanceM/1000).toFixed(2)+
-      " km. Waiting for Traccar."
-    );
-
-    if(vehicleStart){
-      acceptPosition(
-        vehicleStart[0],
-        vehicleStart[1],
-        null,
-        new Date().toISOString()
-      );
-    }
-
-  }catch(err){
-    status("Route error: "+err.message);
-  }
-}
-
-
-// ================= ACTUAL GPS TRACK =================
-
-function acceptPosition(lat,lng,speed,fixTime){
-
-  if(arrived || !truckMarker) return;
-
-  const point = [Number(lat),Number(lng)];
-
-  if(
-    !point.every(Number.isFinite) ||
-    Math.abs(point[0]) > 90 ||
-    Math.abs(point[1]) > 180
-  ) return;
-
-  truckMarker.setLatLng(point);
-
-  truckMarker.setPopupContent(
-    "Traccar Driver Location<br>Speed: "+
-    (speed == null ? "N/A" :
-    (Number(speed)*1.852).toFixed(1)+" km/h")
-  );
-
-  if(!lastAcceptedFix){
-
-    lastAcceptedFix = point;
-    actualPath.push(point);
-
-  }else{
-
-    const step = distanceBetween(lastAcceptedFix,point);
-
-    if(step >= MIN_STEP_METERS && step <= MAX_STEP_METERS){
-
-      traveledM += step;
-      actualPath.push(point);
-      lastAcceptedFix = point;
-
-    }
-  }
-
-  actualPathLine.setLatLngs(actualPath);
-
-  const fixDate = fixTime ? new Date(fixTime) : new Date();
-
-  const age = Math.max(
-    0,
-    Math.round((Date.now()-fixDate.getTime())/1000)
-  );
-
-  gpsStatus(
-    "Traccar GPS active · fix "+age+
-    " seconds old · speed "+
-    (speed == null ? "N/A" :
-    (Number(speed)*1.852).toFixed(1)+" km/h"),
-    age > 120 ? "#d97706" : "#188038"
-  );
-
-  const toDestination = distanceBetween(point,destination);
-
-  status(
-    "En route · "+
-    (traveledM/1000).toFixed(2)+
-    " km travelled · "+
-    (toDestination/1000).toFixed(2)+
-    " km direct to destination"
-  );
-
-  if(toDestination <= ARRIVAL_RADIUS_METERS){
-    finishTrip();
-    return;
-  }
-
-  refreshRoadRoute(point);
-}
-
-
-// ================= LIVE ROAD REROUTING =================
-
-async function refreshRoadRoute(point){
-
-  const now = Date.now();
-
-  if(rerouting || now-lastRerouteAt < 10000) return;
-
-  if(
-    lastReroutePoint &&
-    distanceBetween(lastReroutePoint,point) < 40
-  ) return;
-
-  rerouting = true;
-  lastRerouteAt = now;
-  lastReroutePoint = point;
-
-  try{
-
-    const route = await getRoadRoute(point,destination);
-
-    roadRouteLine.setLatLngs(route.points);
-    roadRouteLine.bringToBack();
-
-    actualPathLine.bringToFront();
-    truckMarker.setZIndexOffset(1000);
-
-  }catch(err){
-    console.warn("Live road reroute failed:",err.message);
-  }
-
-  finally{
-    rerouting = false;
-  }
-}
-
-
-// ================= TRACCAR GPS CONNECTION =================
-
-window.fleetTraccarCallback = function(data){
-
-  gpsRequestPending = false;
-
-  if(!data || !data.success){
-    gpsStatus(
-      "Traccar: "+
-      (data && data.error ? data.error : "Invalid response"),
-      "#d93025"
-    );
-    return;
-  }
-
-  const p = data.position;
-
-  if(!p || p.latitude == null || p.longitude == null){
-    gpsStatus("No latest position available for this device.","#d93025");
-    return;
-  }
-
-  acceptPosition(
-    p.latitude,
-    p.longitude,
-    p.speed,
-    p.fixTime || p.deviceTime
-  );
+};
+
+const TRACCAR_CONFIG = {
+  BASE_URL: 'https://YOUR-TRACCAR-SERVER-URL', // ilisi sa imong tinuod nga Traccar URL
+  API_TOKEN: 'YOUR_TRACCAR_API_TOKEN',        // ilisi sa imong API token (o gamita ang EMAIL/PASSWORD sa ubos)
+  EMAIL: '',
+  PASSWORD: ''
 };
 
 
-function pollTraccar(){
+/************************************************************
+- 1. UPDATE ALL TRIP ROUTES
+ ************************************************************/
 
-  if(arrived || gpsRequestPending) return;
+function updateAllTripRoutes() {
 
-  if(!deviceId){
-    gpsStatus("Missing deviceId in page URL.","#d93025");
-    return;
-  }
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tripsSheet = ss.getSheetByName(SHEET_CONFIG.TRIPS);
 
-  if(!GPS_API_URL){
-    gpsStatus("Set your Traccar GPS Apps Script URL.","#d93025");
-    return;
-  }
+  if (!tripsSheet) return;
 
-  gpsRequestPending = true;
+  const data = tripsSheet.getDataRange().getValues();
 
-  const sep = GPS_API_URL.includes("?") ? "&" : "?";
+  if (data.length < 2) return;
 
-  const script = document.createElement("script");
+  const cols = getColumnIndexes_(data[0]);
 
-  script.src =
-    GPS_API_URL+
-    sep+
-    "deviceId="+encodeURIComponent(deviceId)+
-    "&callback=fleetTraccarCallback&_="+Date.now();
+  const lpMap = buildLocationLookup_(
+    ss.getSheetByName(SHEET_CONFIG.LOADING_POINTS), 3, 4
+  );
 
-  script.async = true;
+  const dpMap = buildLocationLookup_(
+    ss.getSheetByName(SHEET_CONFIG.DELIVERY_POINTS), 2, 3
+  );
 
-  script.onerror = function(){
-    gpsRequestPending = false;
-    script.remove();
+  for (let i = 1; i < data.length; i++) {
 
-    gpsStatus(
-      "Cannot reach GPS Apps Script. Check deployment URL/access.",
-      "#d93025"
+    processTripRow_(
+      tripsSheet,
+      i + 1,
+      data[i],
+      cols,
+      lpMap,
+      dpMap,
+      true
     );
-  };
 
-  script.onload = function(){
-    script.remove();
-  };
+  }
 
-  document.head.appendChild(script);
 }
 
 
-// ================= GOOGLE SHEETS SAVE =================
+/************************************************************
+- 2. IMPROVED AUTOMATIC ON EDIT
+- Supports multiple edited rows.
+ ************************************************************/
 
-async function saveDistanceToGoogleSheet(distanceKm,extra={}){
+function onEdit(e) {
 
-  if(!tripId){
-    sheetStatus("Sheet sync: missing tripId in URL.","#d93025");
-    return;
+  if (!e || !e.range) return;
+
+  const sheet = e.range.getSheet();
+
+  if (sheet.getName() !== SHEET_CONFIG.TRIPS) return;
+
+  const startRow = Math.max(2, e.range.getRow());
+  const endRow = e.range.getLastRow();
+
+  if (startRow > endRow) return;
+
+  const ss = e.source;
+  const lastCol = sheet.getLastColumn();
+
+  const headers = sheet
+    .getRange(1, 1, 1, lastCol)
+    .getValues()[0];
+
+  const cols = getColumnIndexes_(headers);
+
+  const lpMap = buildLocationLookup_(
+    ss.getSheetByName(SHEET_CONFIG.LOADING_POINTS), 3, 4
+  );
+
+  const dpMap = buildLocationLookup_(
+    ss.getSheetByName(SHEET_CONFIG.DELIVERY_POINTS), 2, 3
+  );
+
+  for (let row = startRow; row <= endRow; row++) {
+
+    const rowValues = sheet
+      .getRange(row, 1, 1, lastCol)
+      .getValues()[0];
+
+    processTripRow_(
+      sheet,
+      row,
+      rowValues,
+      cols,
+      lpMap,
+      dpMap,
+      true
+    );
+
   }
 
-  if(!distanceKm || !Number.isFinite(Number(distanceKm))){
-    sheetStatus("Sheet sync: no distance calculated.","#d97706");
-    return;
+}
+
+
+/************************************************************
+- 3. PROCESS INDIVIDUAL TRIP
+ ************************************************************/
+
+function processTripRow_(
+  sheet,
+  rowNum,
+  rowValues,
+  cols,
+  lpMap,
+  dpMap,
+  forceUpdate = false
+) {
+
+  const H = SHEET_CONFIG.HEADERS;
+
+  const tripId = cols[H.TRIP_ID]
+    ? String(rowValues[cols[H.TRIP_ID] - 1]).trim()
+    : '';
+
+  let startCoord = cols[H.LOADING_COORD]
+    ? String(rowValues[cols[H.LOADING_COORD] - 1]).trim()
+    : '';
+
+  let endCoord = cols[H.DELIVERY_COORD]
+    ? String(rowValues[cols[H.DELIVERY_COORD] - 1]).trim()
+    : '';
+
+  // Get Loading Coordinates
+
+  if (!startCoord && cols[H.LOADING_NAME]) {
+
+    const lpName = String(
+      rowValues[cols[H.LOADING_NAME] - 1]
+    ).trim();
+
+    startCoord = lpMap[lpName] || '';
+
   }
 
-  if(saving) return;
+  // Get Delivery Coordinates
 
-  saving = true;
+  if (!endCoord && cols[H.DELIVERY_NAME]) {
 
-  sheetStatus("Sending trip data to Google Sheets...");
+    const dpName = String(
+      rowValues[cols[H.DELIVERY_NAME] - 1]
+    ).trim();
 
-  try{
+    endCoord = dpMap[dpName] || '';
 
-    await fetch(GOOGLE_SHEET_WEBAPP_URL,{
-      method:"POST",
-      mode:"no-cors",
-      headers:{
-        "Content-Type":"text/plain;charset=utf-8"
-      },
-      body:JSON.stringify({
-        tripId:tripId,
-        distanceKm:Number(distanceKm),
-        ...extra
-      })
+  }
+
+  if (!startCoord || !endCoord) return;
+
+  // Fleet Route Tracker Link (with tripId, o, d)
+
+  if (cols[H.ROUTE_LINK]) {
+
+    const existingLink = rowValues[
+      cols[H.ROUTE_LINK] - 1
+    ];
+
+    if (forceUpdate || !existingLink) {
+
+      const trackerUrl = generateFleetTrackerUrl_(
+        tripId,
+        startCoord,
+        endCoord
+      );
+
+      sheet.getRange(
+        rowNum,
+        cols[H.ROUTE_LINK]
+      ).setValue(trackerUrl);
+
+    }
+
+  }
+
+  // OSRM Route Map Image
+
+  if (cols[H.ROUTE_IMG]) {
+
+    const existingImg = rowValues[
+      cols[H.ROUTE_IMG] - 1
+    ];
+
+    if (forceUpdate || !existingImg) {
+
+      const mapImgUrl = generateOSRMStaticMapUrl_(
+        startCoord,
+        endCoord
+      );
+
+      if (mapImgUrl) {
+
+        sheet.getRange(
+          rowNum,
+          cols[H.ROUTE_IMG]
+        ).setValue(mapImgUrl);
+
+      }
+
+    }
+
+  }
+
+}
+
+
+/************************************************************
+- 4. GET COLUMN INDEXES
+ ************************************************************/
+
+function getColumnIndexes_(headers) {
+
+  const cleanHeaders = headers.map(
+    h => String(h).replace(/\s+/g, ' ').trim()
+  );
+
+  const indexes = {};
+
+  Object.values(SHEET_CONFIG.HEADERS).forEach(name => {
+
+    const idx = cleanHeaders.indexOf(name);
+
+    if (idx !== -1) {
+      indexes[name] = idx + 1;
+    }
+
+  });
+
+  return indexes;
+
+}
+
+
+/************************************************************
+- 5. BUILD LOADING / DELIVERY LOOKUP
+ ************************************************************/
+
+function buildLocationLookup_(sheet, nameCol, latLngCol) {
+
+  const map = {};
+
+  if (!sheet) return map;
+
+  const rows = sheet.getDataRange().getValues();
+
+  for (let i = 1; i < rows.length; i++) {
+
+    const name = String(
+      rows[i][nameCol - 1]
+    ).trim();
+
+    const coord = String(
+      rows[i][latLngCol - 1]
+    ).trim();
+
+    if (name && coord) {
+
+      map[name] = coord;
+
+    }
+
+  }
+
+  return map;
+
+}
+
+
+/************************************************************
+- 6. FLEET ROUTE TRACKER URL (GITHUB PAGES MAP)
+ ************************************************************/
+
+function generateFleetTrackerUrl_(
+  tripId,
+  startLatLng,
+  endLatLng
+) {
+
+  const origin = encodeURIComponent(startLatLng);
+  const dest = encodeURIComponent(endLatLng);
+  const idParam = tripId ? `tripId=${encodeURIComponent(tripId)}&` : '';
+
+  return `${SHEET_CONFIG.TRACKER_BASE_URL}?${idParam}o=${origin}&d=${dest}`;
+
+}
+
+
+/************************************************************
+- 7. OSRM STATIC ROUTE MAP IMAGE
+ ************************************************************/
+
+function generateOSRMStaticMapUrl_(
+  startLatLng,
+  endLatLng
+) {
+
+  try {
+
+    const [lat1, lon1] = startLatLng
+      .split(',')
+      .map(s => s.trim());
+
+    const [lat2, lon2] = endLatLng
+      .split(',')
+      .map(s => s.trim());
+
+    if (
+      !lat1 || !lon1 ||
+      !lat2 || !lon2
+    ) return '';
+
+    const osrmUrl =
+      `https://router.project-osrm.org/route/v1/driving/` +
+      `${lon1},${lat1};${lon2},${lat2}` +
+      `?overview=full&geometries=polyline`;
+
+    const response = UrlFetchApp.fetch(
+      osrmUrl,
+      { muteHttpExceptions: true }
+    );
+
+    if (response.getResponseCode() !== 200) {
+      return '';
+    }
+
+    const json = JSON.parse(
+      response.getContentText()
+    );
+
+    if (
+      json.code !== 'Ok' ||
+      !json.routes ||
+      !json.routes.length
+    ) return '';
+
+    const encodedPolyline = encodeURIComponent(
+      json.routes[0].geometry
+    );
+
+    return (
+      `https://staticmap.openstreetmap.de/staticmap.php` +
+      `?size=600x400&maptype=mapnik` +
+      `&markers=${lat1},${lon1},ol-marker-green|${lat2},${lon2},ol-marker` +
+      `&path=weight:5|color:0x0066ffff|enc:${encodedPolyline}`
+    );
+
+  } catch (err) {
+
+    Logger.log('OSRM Error: ' + err.toString());
+
+    return '';
+
+  }
+
+}
+
+
+/************************************************************
+- 8. DRIVING DISTANCE CALCULATOR
+ ************************************************************/
+
+function DRIVING_DISTANCE_KM(origin, destination) {
+
+  if (!origin || !destination) return '';
+
+  try {
+
+    const directions = Maps.newDirectionFinder()
+      .setOrigin(origin.toString().trim())
+      .setDestination(destination.toString().trim())
+      .setMode(Maps.DirectionFinder.Mode.DRIVING)
+      .getDirections();
+
+    if (
+      directions.routes &&
+      directions.routes.length > 0
+    ) {
+
+      const meters =
+        directions.routes[0].legs[0].distance.value;
+
+      return Math.round(
+        (meters / 1000) * 100
+      ) / 100;
+
+    }
+
+    return 'Route not found';
+
+  } catch (err) {
+
+    Logger.log('Distance Error: ' + err.toString());
+
+    return 'Error';
+
+  }
+
+}
+
+
+/************************************************************
+- 9. WEB APP ENDPOINT: SAVE LIVE GPS DISTANCE FROM MAP
+ ************************************************************/
+
+function doPost(e) {
+
+  try {
+
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse_({ status: 'error', message: 'Empty payload' });
+    }
+
+    const payload = JSON.parse(e.postData.contents);
+    const tripId = String(payload.tripId || '').trim();
+    const distanceKm = String(payload.distanceKm || '').trim();
+
+    if (!tripId || !distanceKm) {
+      return jsonResponse_({ status: 'error', message: 'Missing tripId or distanceKm' });
+    }
+
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const tripsSheet = ss.getSheetByName(SHEET_CONFIG.TRIPS) || ss.getSheets()[0];
+    const data = tripsSheet.getDataRange().getValues();
+
+    if (data.length < 2) {
+      return jsonResponse_({ status: 'error', message: 'No trip rows found' });
+    }
+
+    const cols = getColumnIndexes_(data[0]);
+    const tripIdCol = cols[SHEET_CONFIG.HEADERS.TRIP_ID];
+    const distCol = cols[SHEET_CONFIG.HEADERS.TOTAL_DISTANCE];
+
+    if (!tripIdCol || !distCol) {
+      return jsonResponse_({
+        status: 'error',
+        message: 'Trip ID or Total Distance Travelled (KM) column not found'
+      });
+    }
+
+    for (let i = 1; i < data.length; i++) {
+      const rowTripId = String(data[i][tripIdCol - 1]).trim();
+      if (rowTripId === tripId) {
+        tripsSheet.getRange(i + 1, distCol).setValue(distanceKm + ' Km');
+        return jsonResponse_({
+          status: 'success',
+          tripId: tripId,
+          row: i + 1,
+          distance: distanceKm + ' Km'
+        });
+      }
+    }
+
+    return jsonResponse_({
+      status: 'error',
+      message: 'Trip ID not found: ' + tripId
     });
 
-    sheetStatus(
-      "Save request sent. Verify trip "+
-      tripId+" in Google Sheets.",
-      "#188038"
-    );
-
-  }catch(err){
-
-    sheetStatus("Sheet save failed: "+err.message,"#d93025");
-
-  }finally{
-    saving = false;
+  } catch (err) {
+    return jsonResponse_({ status: 'error', message: err.toString() });
   }
+
 }
 
 
-function tripLogData(){
+/************************************************************
+- 10. TRACCAR GPS TO DESTINATION -> TOTAL DISTANCE TRAVELLED
+ ************************************************************/
 
-  return {
-    startedAt:new Date(startedAt).toISOString(),
+function updateTotalDistanceFromTraccar() {
 
-    arrivedAt:arrivedAt ?
-      new Date(arrivedAt).toISOString() : "",
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const tripsSheet = ss.getSheetByName(SHEET_CONFIG.TRIPS);
 
-    durationMin:arrivedAt ?
-      Math.round((arrivedAt-startedAt)/60000) : "",
+  if (!tripsSheet) return;
 
-    traveledKm:(traveledM/1000).toFixed(2),
+  const data = tripsSheet.getDataRange().getValues();
+  if (data.length < 2) return;
 
-    plannedKm:(plannedDistanceM/1000).toFixed(2)
+  const H = SHEET_CONFIG.HEADERS;
+  const cols = getColumnIndexes_(data[0]);
+
+  const destCol = cols[H.DELIVERY_COORD];
+  const distCol = cols[H.TOTAL_DISTANCE];
+  const driverIdCol = cols[H.DRIVER_ID];
+
+  if (!destCol || !distCol || !driverIdCol) {
+    Logger.log('Missing Delivery Coordinates, Total Distance Travelled (KM), or Driver Identifier Number column');
+    return;
+  }
+
+  const positionsByUniqueId = getTraccarLatestPositionsMap_();
+
+  for (let i = 1; i < data.length; i++) {
+
+    const rowNum = i + 1;
+    const driverIdent = String(data[i][driverIdCol - 1] || '').trim();
+    const destCoord = String(data[i][destCol - 1] || '').trim();
+    const existingDist = String(data[i][distCol - 1] || '').trim();
+
+    if (!driverIdent || !destCoord || existingDist) continue;
+
+    const gpsPos = positionsByUniqueId[driverIdent];
+    if (!gpsPos) continue;
+
+    const km = getOsrmDrivingKm_(`${gpsPos.lat},${gpsPos.lng}`, destCoord);
+
+    if (km !== null) {
+      tripsSheet.getRange(rowNum, distCol).setValue(km + ' Km');
+    }
+
+  }
+
+}
+
+function getTraccarLatestPositionsMap_() {
+
+  const map = {};
+  const baseUrl = String(TRACCAR_CONFIG.BASE_URL || '').replace(/\/+$/, '');
+
+  if (!baseUrl || baseUrl.includes('YOUR-TRACCAR-SERVER-URL')) {
+    return map;
+  }
+
+  const options = {
+    method: 'get',
+    muteHttpExceptions: true,
+    headers: {
+      'Accept': 'application/json'
+    }
   };
-}
 
-
-function showTripLog(){
-
-  $("logStart").textContent = formatTime(startedAt);
-  $("logEnd").textContent = formatTime(arrivedAt);
-
-  $("logDuration").textContent =
-    formatDuration(arrivedAt-startedAt);
-
-  $("logTraveled").textContent =
-    (traveledM/1000).toFixed(2)+" km";
-
-  $("logPlanned").textContent =
-    (plannedDistanceM/1000).toFixed(2)+" km";
-
-  $("tripLog").style.display = "block";
-}
-
-
-// ================= ARRIVAL =================
-
-async function finishTrip(){
-
-  if(arrived) return;
-
-  arrived = true;
-  arrivedAt = Date.now();
-
-  if(pollTimer) clearInterval(pollTimer);
-
-  showTripLog();
-
-  status(
-    "Arrived at Delivery Point. Actual GPS distance: "+
-    (traveledM/1000).toFixed(2)+" km."
-  );
-
-  if(tripId){
-    await saveDistanceToGoogleSheet(
-      (traveledM/1000).toFixed(2),
-      tripLogData()
+  if (TRACCAR_CONFIG.API_TOKEN && !TRACCAR_CONFIG.API_TOKEN.includes('YOUR_TRACCAR_API_TOKEN')) {
+    options.headers['Authorization'] = 'Bearer ' + TRACCAR_CONFIG.API_TOKEN;
+  } else if (TRACCAR_CONFIG.EMAIL && TRACCAR_CONFIG.PASSWORD) {
+    options.headers['Authorization'] = 'Basic ' + Utilities.base64Encode(
+      TRACCAR_CONFIG.EMAIL + ':' + TRACCAR_CONFIG.PASSWORD
     );
   }
+
+  const devRes = UrlFetchApp.fetch(`${baseUrl}/api/devices`, options);
+  if (devRes.getResponseCode() !== 200) {
+    Logger.log('Traccar devices error: ' + devRes.getContentText());
+    return map;
+  }
+
+  const devices = JSON.parse(devRes.getContentText());
+  const idToUniqueId = {};
+
+  devices.forEach(d => {
+    if (d.id && d.uniqueId) {
+      idToUniqueId[String(d.id)] = String(d.uniqueId).trim();
+    }
+  });
+
+  const posRes = UrlFetchApp.fetch(`${baseUrl}/api/positions`, options);
+  if (posRes.getResponseCode() !== 200) {
+    Logger.log('Traccar positions error: ' + posRes.getContentText());
+    return map;
+  }
+
+  const positions = JSON.parse(posRes.getContentText());
+
+  positions.forEach(p => {
+    const uniqueId = idToUniqueId[String(p.deviceId)];
+    if (uniqueId && typeof p.latitude === 'number' && typeof p.longitude === 'number') {
+      map[uniqueId] = {
+        lat: p.latitude,
+        lng: p.longitude
+      };
+    }
+  });
+
+  return map;
+
 }
 
+function getOsrmDrivingKm_(originLatLng, destLatLng) {
 
-window.manualSaveDistance = function(){
+  try {
 
-  saveDistanceToGoogleSheet(
-    (traveledM/1000).toFixed(2),
-    tripLogData()
-  );
-};
+    const [lat1, lon1] = originLatLng.split(',').map(s => Number(s.trim()));
+    const [lat2, lon2] = destLatLng.split(',').map(s => Number(s.trim()));
 
+    if (
+      !Number.isFinite(lat1) || !Number.isFinite(lon1) ||
+      !Number.isFinite(lat2) || !Number.isFinite(lon2)
+    ) return null;
 
-// ================= RESET =================
+    const url =
+      `https://router.project-osrm.org/route/v1/driving/` +
+      `${lon1},${lat1};${lon2},${lat2}?overview=false`;
 
-window.resetRoute = function(){
+    const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return null;
 
-  if(!routeCoordinates.length || !truckMarker) return;
+    const json = JSON.parse(res.getContentText());
+    if (json.code !== 'Ok' || !json.routes || !json.routes.length) return null;
 
-  if(pollTimer) clearInterval(pollTimer);
+    return (json.routes[0].distance / 1000).toFixed(2);
 
-  arrived = false;
-  arrivedAt = null;
-  traveledM = 0;
-  actualPath = [];
+  } catch (err) {
 
-  lastAcceptedFix = null;
-  lastReroutePoint = null;
-  lastRerouteAt = 0;
-
-  startedAt = Date.now();
-
-  actualPathLine.setLatLngs([]);
-  roadRouteLine.setLatLngs(routeCoordinates);
-
-  $("tripLog").style.display = "none";
-
-  const start = truckMarker.getLatLng();
-  const point = [start.lat,start.lng];
-
-  lastAcceptedFix = point;
-  actualPath = [point];
-
-  status("Tracking reset. Waiting for the next Traccar GPS update.");
-
-  sheetStatus(
-    "Sheet sync: waiting. No previous records were deleted."
-  );
-
-  pollTraccar();
-
-  pollTimer = setInterval(pollTraccar,GPS_POLL_MS);
-};
-
-
-// ================= START TRACKER =================
-
-async function start(){
-
-  await loadRoute();
-
-  if(!routeCoordinates.length) return;
-
-  if(!deviceId){
-
-    gpsStatus(
-      "Add &deviceId=YOUR_TRACCAR_DEVICE_ID to the URL.",
-      "#d97706"
-    );
-
-  }else{
-
-    pollTraccar();
-
-    pollTimer = setInterval(
-      pollTraccar,
-      GPS_POLL_MS
-    );
+    Logger.log('OSRM error: ' + err.toString());
+    return null;
 
   }
+
 }
 
-start();
-
-</script>
-</body>
-</html>
+function jsonResponse_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
